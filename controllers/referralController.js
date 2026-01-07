@@ -1,5 +1,6 @@
 const Referral = require('../models/Referral');
 const User = require('../models/User');
+const Rider = require('../models/RiderSchema');
 const ReferralCampaign = require('../models/ReferralCampaign');
 
 // Get referral statistics for a user
@@ -68,8 +69,16 @@ exports.getReferralStatsByPhone = async (req, res) => {
       });
     }
 
-    // Find the user by phone
-    const user = await User.findOne({ phone });
+    // Find the user by phone - check both User and Rider collections
+    let user = await User.findOne({ phone });
+    let userType = 'customer';
+    
+    if (!user) {
+      // Check Rider collection
+      user = await Rider.findOne({ phone });
+      userType = 'rider';
+    }
+    
     if (!user) {
       return res.status(404).json({
         success: false,
@@ -78,16 +87,26 @@ exports.getReferralStatsByPhone = async (req, res) => {
     }
 
     // Get all referrals made by this user
-    const referrals = await Referral.find({ referrerId: user._id }).populate('referredUserId', 'name phone role');
+    // Search by both referrerId and referrerPhone (for cases where referrerId is null)
+    const referrals = await Referral.find({
+      $or: [
+        { referrerId: user._id },
+        { referrerPhone: phone }
+      ]
+    }).populate('referredUserId', 'name phone role');
 
-    // Calculate statistics
+    // Calculate statistics using totalRewardsEarned and pendingRewards fields
     const totalReferrals = referrals.length;
     const completedReferrals = referrals.filter((r) => r.status === 'completed' || r.status === 'paid').length;
     const pendingReferrals = referrals.filter((r) => r.status === 'pending').length;
-    const totalEarnings = referrals.filter((r) => r.status === 'paid').reduce((sum, r) => sum + r.rewardAmount, 0);
-    const pendingEarnings = referrals.filter((r) => r.status === 'completed').reduce((sum, r) => sum + r.rewardAmount, 0);
+    
+    // Calculate total earnings from all referrals (including pending ones with earned rewards)
+    const totalEarnings = referrals.reduce((sum, r) => sum + (r.totalRewardsEarned || 0), 0);
+    
+    // Calculate pending earnings (rewards earned but not yet paid)
+    const pendingEarnings = referrals.reduce((sum, r) => sum + (r.pendingRewards || 0), 0);
 
-    // Group by vehicle type
+    // Group by vehicle type - count referrals with each vehicle type
     const referralsByType = {
       '2W': referrals.filter((r) => r.vehicleType === '2W').length,
       '3W': referrals.filter((r) => r.vehicleType === '3W').length,
@@ -101,7 +120,8 @@ exports.getReferralStatsByPhone = async (req, res) => {
           id: user._id,
           name: user.name,
           phone: user.phone,
-          referralCode: user.referralCode || 'N/A'
+          referralCode: user.referralCode || 'N/A',
+          userType: userType
         },
         totalReferrals,
         completedReferrals,
@@ -115,8 +135,11 @@ exports.getReferralStatsByPhone = async (req, res) => {
           referredUserPhone: r.referredUserPhone,
           vehicleType: r.vehicleType,
           rewardAmount: r.rewardAmount,
+          totalRewardsEarned: r.totalRewardsEarned || 0,
+          pendingRewards: r.pendingRewards || 0,
           status: r.status,
-          createdAt: r.createdAt
+          createdAt: r.createdAt,
+          milestonesCompleted: r.milestonesCompleted?.length || 0
         }))
       }
     });

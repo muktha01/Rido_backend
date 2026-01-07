@@ -79,6 +79,16 @@ const referralSchema = new mongoose.Schema(
       type: String,
       default: null
     },
+    
+    // Reward tracking for customer referrals
+    rewardCredited: {
+      type: Boolean,
+      default: false
+    },
+    completedAt: {
+      type: Date,
+      default: null
+    },
 
     // Campaign info
     campaignType: {
@@ -88,6 +98,14 @@ const referralSchema = new mongoose.Schema(
 
     // Milestone tracking
     totalRidesCompleted: {
+      type: Number,
+      default: 0
+    },
+    totalRewardsEarned: {
+      type: Number,
+      default: 0
+    },
+    pendingRewards: {
       type: Number,
       default: 0
     },
@@ -105,6 +123,7 @@ const referralSchema = new mongoose.Schema(
         title: String,
         rides: Number,
         reward: Number,
+        rewardAmount: Number, // Alias for compatibility
         completedAt: Date,
         rewardCredited: Boolean,
         transactionId: String

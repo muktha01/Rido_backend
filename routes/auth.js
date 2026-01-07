@@ -4,6 +4,7 @@ const {
   sendmobileOTP,
   verifymobileOTP,
   verifyRiderMobileOTP,
+  validateReferralCode,
   adminRegister,
   adminLogin,
   adminLogout,
@@ -21,6 +22,7 @@ const { adminAuth } = require('../middlewares/adminAuth');
 router.post('/send-otp', sendmobileOTP);
 router.post('/verify-otp', verifymobileOTP);
 router.post('/verify-rider-otp', verifyRiderMobileOTP);
+router.post('/validate-referral-code', validateReferralCode);
 
 // Admin authentication routes
 router.post('/auth/admin/register', adminRegister);

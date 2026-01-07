@@ -5,6 +5,9 @@ const couponController = require('../controllers/couponController');
 // Get all coupons (with filters)
 router.get('/all', couponController.getAllCoupons);
 
+// Get user-specific coupons (including referral coupon)
+router.get('/user/:userId', couponController.getUserCoupons);
+
 // Get coupon statistics
 router.get('/stats', couponController.getCouponStats);
 

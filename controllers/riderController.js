@@ -377,6 +377,21 @@ exports.createRider = async (req, res) => {
         images: Object.keys(updatedRider.images || {})
       });
 
+      // Create referral record if rider used someone's referral code
+      if (usedReferralCode) {
+        try {
+          console.log('🎁 Creating referral record for existing rider:', updatedRider.phone, 'with code:', usedReferralCode);
+          await createReferralRecord(usedReferralCode, updatedRider);
+          console.log('✅ Referral record created successfully for existing rider');
+        } catch (refErr) {
+          console.error('⚠️ Failed to create referral record for existing rider:', refErr.message);
+          console.error('⚠️ Full error:', refErr);
+          // Don't fail registration if referral creation fails
+        }
+      } else {
+        console.log('ℹ️ No referral code provided during registration (existing rider)');
+      }
+
       return res.status(201).json({
         message: 'Rider registration completed successfully',
         rider: {
@@ -465,14 +480,19 @@ exports.createRider = async (req, res) => {
     // Create referral record if rider used someone's referral code
     if (usedReferralCode) {
       try {
-        await createReferralRecord(usedReferralCode, rider);
+        console.log('🎁 Creating referral record for:', savedRider.phone, 'with code:', usedReferralCode);
+        await createReferralRecord(usedReferralCode, savedRider);
+        console.log('✅ Referral record created successfully');
       } catch (refErr) {
         console.error('⚠️ Failed to create referral record:', refErr.message);
+        console.error('⚠️ Full error:', refErr);
         // Don't fail registration if referral creation fails
       }
+    } else {
+      console.log('ℹ️ No referral code provided during registration');
     }
 
-    const token = jwt.sign({ phone, userId: rider._id }, process.env.JWT_SECRET, {
+    const token = jwt.sign({ phone, userId: savedRider._id }, process.env.JWT_SECRET, {
       expiresIn: '30d' // Token valid for 30 days
     });
 
@@ -503,15 +523,37 @@ async function createReferralRecord(referralCode, referredRider) {
     throw new Error('Invalid referral code');
   }
 
-  // Get active campaign for vehicle type
-  const campaign = await ReferralCampaign.findOne({
-    vehicleType: referredRider.vehicleType,
-    isActive: true
-  });
-
-  if (!campaign) {
-    console.log('⚠️ No active campaign found for vehicle type:', referredRider.vehicleType);
-    throw new Error('No active campaign for this vehicle type');
+  // Get active campaign - For riders, we'll use a generic campaign or create without it
+  // Vehicle type will be updated later when rider completes vehicle registration
+  let campaign = null;
+  let rewardAmount = 0;
+  let campaignType = 'Default Rider Referral';
+  
+  if (referredRider.vehicleType) {
+    campaign = await ReferralCampaign.findOne({
+      vehicleType: referredRider.vehicleType,
+      isActive: true
+    });
+    
+    if (campaign) {
+      rewardAmount = campaign.maxReward || 0;
+      campaignType = campaign.name;
+      console.log('✅ Found campaign for vehicle type:', referredRider.vehicleType, '- Max reward: ₹' + rewardAmount);
+    } else {
+      console.log('⚠️ No active campaign found for vehicle type:', referredRider.vehicleType);
+    }
+  } else {
+    // No vehicle type yet - rider is just registering, vehicle details come later
+    console.log('ℹ️ Rider has no vehicle type yet - using default campaign');
+    // Try to find any active rider campaign as fallback
+    campaign = await ReferralCampaign.findOne({
+      vehicleType: '2W', // Default to 2W campaign as fallback
+      isActive: true
+    });
+    if (campaign) {
+      rewardAmount = campaign.maxReward || 0;
+      campaignType = campaign.name + ' (Pending Vehicle)';
+    }
   }
 
   // Create referral record
@@ -524,9 +566,11 @@ async function createReferralRecord(referralCode, referredRider) {
     referredUserPhone: referredRider.phone,
     referredUserName: referredRider.name || 'N/A',
     referredUserRole: 'rider',
-    vehicleType: referredRider.vehicleType,
-    rewardAmount: campaign.maxReward || 0,
-    campaignType: campaign.name || 'Default',
+    referralType: 'rider',
+    vehicleType: referredRider.vehicleType || null,
+    rewardAmount: rewardAmount,
+    campaignId: campaign ? campaign._id : null,
+    campaignType: campaignType,
     status: 'pending',
     totalRidesCompleted: 0,
     activationDate: new Date(),
@@ -537,8 +581,9 @@ async function createReferralRecord(referralCode, referredRider) {
   console.log('✅ Referral record created:', newReferral._id);
   console.log('   Referrer:', referrer.name, '(' + referrer.phone + ')');
   console.log('   Referred:', referredRider.name, '(' + referredRider.phone + ')');
-  console.log('   Vehicle:', referredRider.vehicleType);
-  console.log('   Max Reward: ₹' + campaign.maxReward);
+  console.log('   Vehicle:', referredRider.vehicleType || 'Not set yet');
+  console.log('   Max Reward: ₹' + rewardAmount);
+  console.log('   Campaign:', campaignType);
   
   return newReferral;
 }
@@ -747,6 +792,54 @@ exports.updateRider = async (req, res) => {
       documentStatus: rider.documentStatus
     });
 
+    // Update referral record if vehicle type was added
+    if (updateData.vehicleType && updateData.vehicleType !== existingRider.vehicleType) {
+      try {
+        console.log('🎁 Vehicle type updated, checking referral record...');
+        const Referral = require('../models/Referral');
+        const ReferralCampaign = require('../models/ReferralCampaign');
+        
+        // Find referral record for this rider
+        const referralRecord = await Referral.findOne({ referredUserId: rider._id });
+        
+        if (referralRecord && (!referralRecord.vehicleType || referralRecord.vehicleType === null)) {
+          console.log('🎁 Found referral record without vehicle type, updating...');
+          
+          // Get the appropriate campaign for this vehicle type
+          const campaign = await ReferralCampaign.findOne({
+            vehicleType: updateData.vehicleType,
+            isActive: true
+          });
+          
+          if (campaign) {
+            // Update referral with vehicle type and campaign details
+            referralRecord.vehicleType = updateData.vehicleType;
+            referralRecord.campaignId = campaign._id;
+            referralRecord.campaignType = campaign.name;
+            referralRecord.rewardAmount = campaign.maxReward || campaign.rewardAmount;
+            
+            await referralRecord.save();
+            
+            console.log('✅ Referral record updated with vehicle type:', {
+              referralId: referralRecord._id,
+              vehicleType: updateData.vehicleType,
+              campaign: campaign.name,
+              maxReward: campaign.maxReward
+            });
+          } else {
+            console.log('⚠️ No active campaign found for vehicle type:', updateData.vehicleType);
+          }
+        } else if (referralRecord) {
+          console.log('ℹ️ Referral record already has vehicle type:', referralRecord.vehicleType);
+        } else {
+          console.log('ℹ️ No referral record found for this rider');
+        }
+      } catch (refErr) {
+        console.error('⚠️ Error updating referral record:', refErr.message);
+        // Don't fail the rider update if referral update fails
+      }
+    }
+
     res.json({
       message: 'Rider vehicle details and documents updated successfully. Pending admin verification.',
       rider: rider,
@@ -794,15 +887,16 @@ exports.getRiderById = async (req, res) => {
     // Check if identifier looks like a MongoDB ObjectId (24 hex characters)
     if (identifier.match(/^[0-9a-fA-F]{24}$/)) {
       console.log('🔍 Fetching rider by MongoDB ID:', identifier);
-      rider = await Rider.findById(identifier);
+      // Use read preference 'primary' to ensure fresh data
+      rider = await Rider.findById(identifier).read('primary');
     } else {
       // Assume it's a phone number or customerId
       console.log('🔍 Fetching rider by phone/customerId:', identifier);
       
-      // Try exact match first
+      // Try exact match first with primary read for fresh data
       rider = await Rider.findOne({
         $or: [{ phone: identifier }, { customerId: identifier }]
-      });
+      }).read('primary');
       
       // If not found, try with cleaned phone number (remove spaces, dashes, etc.)
       if (!rider) {
@@ -814,7 +908,7 @@ exports.getRiderById = async (req, res) => {
             { phone: identifier },
             { customerId: identifier }
           ]
-        });
+        }).read('primary');
       }
       
       // If still not found, log all riders with similar phone numbers for debugging
@@ -1307,21 +1401,24 @@ exports.updateOnlineStatus = async (req, res) => {
 
     // Update the rider with new data
     Object.assign(rider, updateData);
-    await rider.save();
+    const savedRider = await rider.save();
 
     console.log('✅ Rider status updated:', {
-      phone: rider.phone,
-      isOnline: rider.isOnline,
-      location: rider.currentLocation?.coordinates
+      phone: savedRider.phone,
+      isOnline: savedRider.isOnline,
+      location: savedRider.currentLocation?.coordinates
     });
 
+    // IMPORTANT: Return the SAVED rider data to ensure client gets latest state
     res.status(200).json({
       success: true,
       message: 'Rider status updated successfully',
       data: {
-        isOnline: rider.isOnline,
-        lastSeen: rider.lastSeen,
-        currentLocation: rider.currentLocation
+        isOnline: savedRider.isOnline,
+        lastSeen: savedRider.lastSeen,
+        currentLocation: savedRider.currentLocation,
+        _id: savedRider._id,
+        phone: savedRider.phone
       }
     });
   } catch (error) {

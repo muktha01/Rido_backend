@@ -305,6 +305,86 @@ exports.applyCoupon = async (req, res) => {
   }
 };
 
+// Get user-specific coupons (including referral coupon)
+exports.getUserCoupons = async (req, res) => {
+  try {
+    const { userId } = req.params;
+
+    console.log('🎟️ Fetching coupons for user:', userId);
+
+    // Find user to get their referral coupon code
+    const User = require('../models/User');
+    const mongoose = require('mongoose');
+    
+    // Build query based on userId format
+    const query = { $or: [] };
+    
+    // Only add _id to query if userId is a valid ObjectId
+    if (mongoose.Types.ObjectId.isValid(userId) && userId.length === 24) {
+      query.$or.push({ _id: userId });
+    }
+    
+    // Always check customerId and phone
+    query.$or.push({ customerId: userId }, { phone: userId });
+    
+    const user = await User.findOne(query).select('referralCouponCode firstBookingCompleted');
+
+    if (!user) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+
+    const coupons = [];
+    const now = new Date();
+
+    // Get user's personal referral coupon if exists and not used
+    if (user.referralCouponCode && !user.firstBookingCompleted) {
+      const referralCoupon = await Coupon.findOne({
+        couponCode: user.referralCouponCode,
+        isActive: true,
+        validityEnd: { $gte: now }
+      });
+
+      if (referralCoupon && referralCoupon.used < (referralCoupon.usageLimitNumber || 1)) {
+        coupons.push({
+          ...referralCoupon.toObject(),
+          isPersonal: true,
+          tag: 'REFERRAL REWARD'
+        });
+      }
+    }
+
+    // Get all active public coupons
+    const publicCoupons = await Coupon.find({
+      isActive: true,
+      status: 'Active',
+      validityStart: { $lte: now },
+      validityEnd: { $gte: now },
+      $or: [
+        { applicableFor: 'all' },
+        { applicableFor: 'customer' }
+      ],
+      // Exclude personal coupons
+      createdBy: { $ne: 'System - Referral Program' }
+    }).sort({ createdAt: -1 });
+
+    publicCoupons.forEach(coupon => {
+      coupons.push({
+        ...coupon.toObject(),
+        isPersonal: false
+      });
+    });
+
+    console.log(`✅ Found ${coupons.length} coupons for user`);
+    res.json({
+      success: true,
+      coupons: coupons
+    });
+  } catch (err) {
+    console.error('Get user coupons error:', err);
+    res.status(500).json({ error: err.message });
+  }
+};
+
 // Get coupon statistics
 exports.getCouponStats = async (req, res) => {
   try {

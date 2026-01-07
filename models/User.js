@@ -18,6 +18,7 @@ const userSchema = new mongoose.Schema(
     // Customer referral tracking
     firstBookingCompleted: { type: Boolean, default: false },
     referralDiscountUsed: { type: Boolean, default: false },
+    referralCouponCode: { type: String, default: null }, // Personal referral coupon for referred users
     // Rating system fields
     averageRating: { type: Number, default: 0, min: 0, max: 5 },
     totalReviews: { type: Number, default: 0 },

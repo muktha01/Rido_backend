@@ -160,10 +160,26 @@ exports.createUser = async (req, res) => {
     // Generate JWT
     const token = jwt.sign({ userId: newUser._id, role: newUser.role }, process.env.JWT_SECRET, { expiresIn: '7d' });
 
-    console.log(token);
+    console.log('✅ User created successfully with token');
+    
+    // Return user data without password
+    const userResponse = {
+      _id: newUser._id,
+      name: newUser.name,
+      lname: newUser.lname,
+      phone: newUser.phone,
+      gender: newUser.gender,
+      role: newUser.role,
+      profilePhoto: newUser.profilePhoto,
+      customerId: newUser.customerId,
+      referralCode: newUser.referralCode,
+      walletBalance: newUser.walletBalance || 0
+    };
+    
     res.status(201).json({
       message: 'User created successfully',
-      token
+      token,
+      user: userResponse
     });
   } catch (err) {
     console.error('Create user error:', err);
@@ -226,8 +242,66 @@ async function createCustomerReferralRecord(referredUser, usedReferralCode) {
 
     await referral.save();
     console.log(`✅ Customer referral record created: ${referrer.customerId} → ${referredUser.customerId}`);
+
+    // Create personal referral coupon for the new user
+    await createReferralCouponForUser(referredUser, settings);
+
   } catch (error) {
     console.error('Error creating customer referral record:', error);
+  }
+}
+
+// Helper function to create a personal referral coupon for referred user
+async function createReferralCouponForUser(user, settings) {
+  try {
+    const Coupon = require('../models/Coupon');
+    
+    // Generate unique coupon code
+    const couponCode = `WELCOME${user.customerId || user.phone.slice(-4)}`;
+    
+    // Check if coupon already exists
+    const existingCoupon = await Coupon.findOne({ couponCode });
+    if (existingCoupon) {
+      console.log(`⚠️ Referral coupon ${couponCode} already exists`);
+      return;
+    }
+
+    // Create coupon valid for 30 days
+    const validityStart = new Date();
+    const validityEnd = new Date();
+    validityEnd.setDate(validityEnd.getDate() + 30);
+
+    const coupon = new Coupon({
+      couponCode: couponCode,
+      description: `Referral Reward - Get ₹${settings.referredDiscount} off on your first booking!`,
+      discountType: 'Flat Amount',
+      value: settings.referredDiscount,
+      usageLimit: '1', // Single use
+      usageLimitNumber: 1,
+      used: 0,
+      status: 'Active',
+      validityStart: validityStart,
+      validityEnd: validityEnd,
+      createdBy: 'System - Referral Program',
+      minOrderAmount: settings.minBookingAmount,
+      maxDiscountAmount: settings.maxDiscountAmount,
+      applicableFor: ['customer'],
+      vehicleTypes: ['All'],
+      isFirstTimeUser: true,
+      isActive: true
+    });
+
+    await coupon.save();
+    
+    // Store coupon code in user record
+    user.referralCouponCode = couponCode;
+    await user.save();
+
+    console.log(`🎁 Created referral coupon ${couponCode} for user ${user.customerId}`);
+    console.log(`   Discount: ₹${settings.referredDiscount}, Valid until: ${validityEnd.toDateString()}`);
+  } catch (error) {
+    console.error('Error creating referral coupon:', error);
+    // Don't throw - coupon creation failure shouldn't block registration
   }
 }
 

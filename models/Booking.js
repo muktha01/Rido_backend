@@ -231,6 +231,21 @@ const bookingSchema = new mongoose.Schema(
     walletDeductedAtCreation: {
       type: Boolean,
       default: false
+    },
+    // Split payment fields for partial wallet usage
+    walletAmountUsed: {
+      type: Number,
+      default: 0,
+      min: 0
+    },
+    remainingAmountToPay: {
+      type: Number,
+      default: 0,
+      min: 0
+    },
+    partialWalletPayment: {
+      type: Boolean,
+      default: false
     }
   },
   { timestamps: true }

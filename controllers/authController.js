@@ -204,6 +204,75 @@ exports.adminLogin = async (req, res) => {
   }
 };
 
+// Validate Referral Code
+exports.validateReferralCode = async (req, res) => {
+  try {
+    const { referralCode } = req.body;
+
+    if (!referralCode || !referralCode.trim()) {
+      return res.status(400).json({
+        success: false,
+        valid: false,
+        message: 'Referral code is required'
+      });
+    }
+
+    const trimmedCode = referralCode.trim().toUpperCase();
+
+    // Find user with this referral code in User collection
+    let user = await User.findOne({ 
+      referralCode: trimmedCode 
+    }).select('_id name phone referralCode role');
+
+    // If not found in User collection, check Rider collection
+    if (!user) {
+      const Rider = require('../models/RiderSchema');
+      const rider = await Rider.findOne({ 
+        referralCode: trimmedCode 
+      }).select('_id name phone referralCode');
+
+      if (rider) {
+        // Return rider data formatted as user
+        return res.status(200).json({
+          success: true,
+          valid: true,
+          message: 'Valid referral code',
+          referrer: {
+            name: rider.name,
+            role: 'rider'
+          }
+        });
+      }
+
+      // Not found in either collection
+      return res.status(200).json({
+        success: true,
+        valid: false,
+        message: 'Invalid referral code'
+      });
+    }
+
+    // Referral code is valid (found in User collection)
+    return res.status(200).json({
+      success: true,
+      valid: true,
+      message: 'Valid referral code',
+      referrer: {
+        name: user.name,
+        role: user.role
+      }
+    });
+  } catch (error) {
+    console.error('Validate referral code error:', error);
+    res.status(500).json({
+      success: false,
+      valid: false,
+      message: 'Error validating referral code',
+      error: error.message
+    });
+  }
+};
+
 // Admin Logout
 exports.adminLogout = async (req, res) => {
   try {
@@ -414,28 +483,25 @@ exports.sendmobileOTP = async (req, res) => {
   console.log(number, 'number in send mobile otp');
   if (!number) return res.status(400).json({ message: 'Phone number is required' });
 
-  // ============ HARDCODED TEST CREDENTIALS FOR PLAY STORE TESTING ============
-  // Phone: 99999888888, OTP: 1234
-  // TODO: Re-enable OTP service after Play Store approval
-  /*
-  if (number === '99999888888' || number === '+9199999888888') {
-    console.log('🔓 Using hardcoded test credentials for Play Store testing');
-    otpStoree.set(number, '1234');
-    return res.status(200).json({ 
-      message: 'OTP sent successfully (Test Mode)',
-      success: true
-    });
-  }
-  */
-  // ============================================================================
+  // ============ DEVELOPMENT MODE: STATIC OTP FOR ALL NUMBERS ============
+  // Using static OTP 1234 for all phone numbers during development
+  // TODO: Uncomment SMS OTP service below for production
+  console.log('🔓 DEVELOPMENT MODE: Using static OTP 1234 for all numbers');
+  otpStoree.set(number, '1234');
+  return res.status(200).json({ 
+    message: 'OTP sent successfully (Development Mode - OTP: 1234)',
+    success: true,
+    dev_mode: true
+  });
+  // ======================================================================
 
+  /* ============ PRODUCTION: SMS OTP SERVICE (COMMENTED OUT) ============
   // Generate random 4-digit OTP
   const otp = Math.floor(1000 + Math.random() * 9000).toString();
   otpStoree.set(number, otp);
 
   console.log(otp, 'Generated OTP');
 
-  // ============ SMS OTP SERVICE ============
   try {
     // alots.in SMS API Configuration
     const username = 'MohammedNihaz';
@@ -486,6 +552,7 @@ exports.sendmobileOTP = async (req, res) => {
       warning: 'SMS delivery may have failed, but OTP is valid for verification'
     });
   }
+  */ // ============ END SMS OTP SERVICE ============
 };
 
 exports.verifymobileOTP = async (req, res) => {
@@ -495,15 +562,9 @@ exports.verifymobileOTP = async (req, res) => {
     return res.status(400).json({ message: 'Phone number and OTP are required' });
   }
 
-  // ============ HARDCODED TEST CREDENTIALS FOR PLAY STORE TESTING ============
-  // Phone: 99999888888, OTP: 1234
-  /*
-  if ((number === '99999888888' || number === '+9199999888888') && otp === '1234') {
-    console.log('🔓 Using hardcoded test credentials for customer login');
-    // Continue with normal flow - don't delete from store yet
-  } else {
-  */
-  // ============================================================================
+  // ============ DEVELOPMENT MODE: STATIC OTP VERIFICATION ============
+  // All numbers use OTP: 1234 during development
+  console.log('🔓 DEVELOPMENT MODE: Verifying static OTP 1234');
   
   // Normal OTP verification
   const storedOtp = otpStoree.get(number);
@@ -513,6 +574,7 @@ exports.verifymobileOTP = async (req, res) => {
   }
 
   otpStoree.delete(number); // OTP is used, remove it
+  // ===================================================================
 
   try {
     let user = await User.findOne({ phone: number });
@@ -588,15 +650,9 @@ exports.verifyRiderMobileOTP = async (req, res) => {
     return res.status(400).json({ message: 'Phone number and OTP are required' });
   }
 
-  // ============ HARDCODED TEST CREDENTIALS FOR PLAY STORE TESTING ============
-  // Phone: 99999888888, OTP: 1234
-  /*
-  if ((number === '99999888888' || number === '+9199999888888') && otp === '1234') {
-    console.log('🔓 Using hardcoded test credentials for rider login');
-    // Continue with normal flow - don't delete from store yet
-  } else {
-  */
-  // ============================================================================
+  // ============ DEVELOPMENT MODE: STATIC OTP VERIFICATION ============
+  // All numbers use OTP: 1234 during development
+  console.log('🔓 DEVELOPMENT MODE: Verifying static OTP 1234 for rider');
   
   // Normal OTP verification
   const storedOtp = otpStoree.get(number);
@@ -607,6 +663,7 @@ exports.verifyRiderMobileOTP = async (req, res) => {
   }
 
   otpStoree.delete(number); // OTP is used, remove it
+  // ===================================================================
 
   try {
     let rider = await Rider.findOne({ phone: number });

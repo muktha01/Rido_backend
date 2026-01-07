@@ -773,7 +773,7 @@ exports.createBooking = async (req, res) => {
     console.log('Booking created successfully:', booking._id);
 
     // ============================================
-    // DEDUCT WALLET PAYMENT AT BOOKING CREATION
+    // DEDUCT WALLET PAYMENT AT BOOKING CREATION (SUPPORTS PARTIAL PAYMENTS)
     // ============================================
     if (paymentMethod === 'wallet' && userId) {
       try {
@@ -792,50 +792,60 @@ exports.createBooking = async (req, res) => {
         });
         
         if (customer) {
-          const paymentAmount = parseFloat(booking.price || booking.amountPay || 0);
-          
-          console.log(`💰 WALLET DEDUCTION - Booking Creation`);
-          console.log(`   Customer: ${customer.customerId || customer.phone}`);
-          console.log(`   Current balance: ₹${customer.walletBalance || 0}`);
-          console.log(`   Payment amount: ₹${paymentAmount}`);
+          const totalPaymentAmount = parseFloat(booking.price || booking.amountPay || 0);
           
           // Initialize wallet balance if not exists
           if (customer.walletBalance === null || customer.walletBalance === undefined) {
             customer.walletBalance = 0;
           }
           
-          // Check if customer has sufficient balance
-          if (customer.walletBalance < paymentAmount) {
-            console.log(`❌ Insufficient wallet balance. Required: ₹${paymentAmount}, Available: ₹${customer.walletBalance}`);
+          // Calculate wallet deduction (partial or full)
+          const walletAmountToDeduct = Math.min(customer.walletBalance, totalPaymentAmount);
+          const remainingAmount = totalPaymentAmount - walletAmountToDeduct;
+          
+          console.log(`💰 WALLET DEDUCTION - Booking Creation (Partial Payment Supported)`);
+          console.log(`   Customer: ${customer.customerId || customer.phone}`);
+          console.log(`   Current wallet balance: ₹${customer.walletBalance}`);
+          console.log(`   Total payment amount: ₹${totalPaymentAmount}`);
+          console.log(`   Wallet amount to deduct: ₹${walletAmountToDeduct}`);
+          console.log(`   Remaining amount: ₹${remainingAmount}`);
+          
+          if (walletAmountToDeduct === 0) {
+            console.log(`❌ No wallet balance available. Required: ₹${totalPaymentAmount}, Available: ₹${customer.walletBalance}`);
             
             // Rollback booking creation
             await Booking.findByIdAndDelete(booking._id);
             
             return res.status(400).json({
               success: false,
-              message: `Insufficient wallet balance. Required: ₹${paymentAmount}, Available: ₹${customer.walletBalance}`,
-              code: 'INSUFFICIENT_WALLET_BALANCE',
-              required: paymentAmount,
+              message: `No wallet balance available. Please add money to your wallet or select a different payment method.`,
+              code: 'NO_WALLET_BALANCE',
+              required: totalPaymentAmount,
               available: customer.walletBalance
             });
           }
           
-          // Deduct payment amount from customer wallet
+          // Deduct available wallet amount from customer wallet
           const openingBalance = customer.walletBalance;
-          customer.walletBalance = (customer.walletBalance || 0) - paymentAmount;
+          customer.walletBalance = (customer.walletBalance || 0) - walletAmountToDeduct;
           await customer.save();
           
           // Create transaction record for customer
           await Transaction.create({
             userId: customer._id,
-            amount: paymentAmount,
+            amount: walletAmountToDeduct,
             type: 'debit',
-            category: 'booking_earning',
+            category: 'booking_payment',
             status: 'completed',
             bookingId: booking._id,
-            description: `Wallet payment for booking #${booking.bookingId || booking._id.toString().slice(-6)}`,
+            description: walletAmountToDeduct < totalPaymentAmount
+              ? `Partial wallet payment (₹${walletAmountToDeduct} of ₹${totalPaymentAmount}) for booking #${booking.bookingId || booking._id.toString().slice(-6)}`
+              : `Wallet payment for booking #${booking.bookingId || booking._id.toString().slice(-6)}`,
             metadata: {
-              totalAmount: paymentAmount,
+              totalAmount: totalPaymentAmount,
+              walletAmountDeducted: walletAmountToDeduct,
+              remainingAmount: remainingAmount,
+              partialPayment: remainingAmount > 0,
               paymentMethod: 'wallet',
               bookingDetails: {
                 bookingId: booking.bookingId || booking._id.toString().slice(-6),
@@ -850,11 +860,24 @@ exports.createBooking = async (req, res) => {
           
           console.log(`✅ Wallet payment deducted at booking creation!`);
           console.log(`   Previous balance: ₹${openingBalance}`);
-          console.log(`   Payment deducted: ₹${paymentAmount}`);
+          console.log(`   Payment deducted: ₹${walletAmountToDeduct}`);
           console.log(`   New balance: ₹${customer.walletBalance}`);
           
-          // Mark that wallet was already deducted
+          // Store wallet payment details in booking
           booking.walletDeductedAtCreation = true;
+          booking.walletAmountUsed = walletAmountToDeduct;
+          booking.remainingAmountToPay = remainingAmount;
+          booking.partialWalletPayment = remainingAmount > 0;
+          
+          // Update payment status based on remaining amount
+          if (remainingAmount === 0) {
+            booking.paymentStatus = 'completed';
+            booking.cashCollected = true;
+            console.log('   ✅ Full payment via wallet - marked as completed');
+          } else {
+            console.log(`   ⚠️ Partial payment - ₹${remainingAmount} remaining to be collected via ${booking.payFrom || 'cash/online'}`);
+          }
+          
           await booking.save();
           
         } else {
@@ -882,6 +905,23 @@ exports.createBooking = async (req, res) => {
           error: walletError.message
         });
       }
+    } else {
+      // ============================================
+      // NON-WALLET BOOKINGS (Cash/Online Payment)
+      // ============================================
+      console.log('💵 Non-wallet booking - setting payment tracking fields');
+      const totalPaymentAmount = parseFloat(booking.price || booking.amountPay || 0);
+      
+      // For cash/online bookings, entire amount is "remaining to pay"
+      booking.walletAmountUsed = 0;
+      booking.remainingAmountToPay = totalPaymentAmount;
+      booking.partialWalletPayment = false;
+      booking.walletDeductedAtCreation = false;
+      
+      await booking.save();
+      
+      console.log(`   Total amount to collect: ₹${totalPaymentAmount}`);
+      console.log(`   Payment method: ${paymentMethod}`);
     }
 
     // ✅ Mark booking as broadcasted with timestamp
@@ -3550,9 +3590,10 @@ exports.completeBooking = async (req, res) => {
     }
 
     // ============================================
-    // CREDIT RIDER EARNINGS FOR ONLINE/WALLET PAYMENTS
+    // CREDIT RIDER EARNINGS FOR ONLINE/WALLET PAYMENTS (SUPPORTS SPLIT PAYMENTS)
     // ============================================
-    // For online/wallet payments, credit rider wallet with earnings (after platform fee deduction)
+    // For online/wallet payments, credit rider wallet with earnings
+    // IMPORTANT: Wallet portion goes to rider WITHOUT platform fee deduction
     if (booking.rider && (isOnlinePayment || isWalletPayment)) {
       try {
         const Rider = require('../models/RiderSchema');
@@ -3561,13 +3602,62 @@ exports.completeBooking = async (req, res) => {
         const riderId = booking.rider;
         const totalFare = parseFloat(booking.price || booking.amountPay || 0);
         const platformFee = booking.feeBreakdown?.platformFee || 0;
-        const riderEarnings = booking.feeBreakdown?.riderEarnings || (totalFare - platformFee);
+        const platformFeePercentage = booking.feeBreakdown?.platformFeePercentage || 8;
         
-        console.log(`💰 RIDER WALLET CREDIT - Online/Wallet Payment Detected`);
-        console.log(`   Payment Method: ${isWalletPayment ? 'Wallet' : 'Online'}`);
-        console.log(`   Total Fare: ₹${totalFare}`);
-        console.log(`   Platform Fee: ₹${platformFee}`);
-        console.log(`   Rider Earnings: ₹${riderEarnings}`);
+        // Check if partial wallet payment was used
+        const walletAmountUsed = booking.walletAmountUsed || 0;
+        const remainingAmount = booking.remainingAmountToPay || 0;
+        const isPartialWalletPayment = booking.partialWalletPayment || (walletAmountUsed > 0 && remainingAmount > 0);
+        
+        let riderEarnings;
+        let walletEarnings = 0;
+        let otherEarnings = 0;
+        let platformFeeOnOther = 0;
+        
+        if (isPartialWalletPayment && walletAmountUsed > 0 && remainingAmount > 0) {
+          // SPLIT PAYMENT: Wallet + Cash/Online
+          console.log(`💳 SPLIT PAYMENT DETECTED - Rider Earnings Calculation`);
+          console.log(`   Total Fare: ₹${totalFare}`);
+          console.log(`   Wallet Portion: ₹${walletAmountUsed}`);
+          console.log(`   Other Portion (${isOnlinePayment ? 'Online' : 'Cash'}): ₹${remainingAmount}`);
+          
+          // Wallet portion: Goes to rider 100% (NO platform fee deduction)
+          walletEarnings = walletAmountUsed;
+          
+          // Other portion: Platform fee applies
+          platformFeeOnOther = Math.round((remainingAmount * platformFeePercentage) / 100);
+          otherEarnings = remainingAmount - platformFeeOnOther;
+          
+          // Total rider earnings
+          riderEarnings = walletEarnings + otherEarnings;
+          
+          console.log(`   📊 Earnings Breakdown:`);
+          console.log(`      Wallet Earnings (100%): ₹${walletEarnings}`);
+          console.log(`      Other Earnings (after ${platformFeePercentage}% fee): ₹${otherEarnings}`);
+          console.log(`      Platform Fee (on other portion): ₹${platformFeeOnOther}`);
+          console.log(`      Total Rider Earnings: ₹${riderEarnings}`);
+          
+        } else if (walletAmountUsed > 0 && remainingAmount === 0) {
+          // FULL WALLET PAYMENT
+          console.log(`💳 FULL WALLET PAYMENT - Rider Earnings Calculation`);
+          console.log(`   Total Fare: ₹${totalFare}`);
+          
+          // For full wallet payments, use standard calculation
+          riderEarnings = booking.feeBreakdown?.riderEarnings || (totalFare - platformFee);
+          
+          console.log(`   Rider Earnings: ₹${riderEarnings}`);
+          console.log(`   Platform Fee: ₹${platformFee}`);
+          
+        } else {
+          // FULL ONLINE PAYMENT
+          console.log(`💳 FULL ONLINE PAYMENT - Rider Earnings Calculation`);
+          console.log(`   Total Fare: ₹${totalFare}`);
+          
+          riderEarnings = booking.feeBreakdown?.riderEarnings || (totalFare - platformFee);
+          
+          console.log(`   Rider Earnings: ₹${riderEarnings}`);
+          console.log(`   Platform Fee: ₹${platformFee}`);
+        }
         
         const rider = await Rider.findById(riderId);
         if (rider) {
@@ -3597,9 +3687,18 @@ exports.completeBooking = async (req, res) => {
             category: 'booking_earning',
             status: 'completed',
             bookingId: booking._id,
-            description: `Earning from ${isWalletPayment ? 'wallet' : 'online'} payment booking #${booking.bookingId || booking._id.toString().slice(-6)}`,
+            description: isPartialWalletPayment
+              ? `Split payment: ₹${walletAmountUsed} (wallet - 100%) + ₹${remainingAmount} (${isOnlinePayment ? 'online' : 'cash'} - ${100 - platformFeePercentage}%)`
+              : `Earning from ${isWalletPayment ? 'wallet' : 'online'} payment booking #${booking.bookingId || booking._id.toString().slice(-6)}`,
             metadata: {
-              platformFee: platformFee,
+              splitPayment: isPartialWalletPayment,
+              walletPortion: walletAmountUsed,
+              walletEarnings: walletEarnings,
+              otherPortion: remainingAmount,
+              otherEarnings: otherEarnings,
+              platformFeeOnOther: platformFeeOnOther,
+              platformFee: isPartialWalletPayment ? platformFeeOnOther : platformFee,
+              totalPlatformFee: platformFee,
               riderEarning: riderEarnings,
               totalAmount: totalFare,
               paymentMethod: isWalletPayment ? 'wallet' : 'online',
