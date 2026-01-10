@@ -39,8 +39,8 @@ exports.generateShareToken = async (req, res) => {
 
     console.log('✅ Share token generated:', shareToken);
 
-    // Use environment variable or default to current backend URL
-    const baseUrl = process.env.FRONTEND_URL || 'http://192.168.1.50:3000';
+    // Use environment variable or default to production backend URL
+    const baseUrl = process.env.FRONTEND_URL || 'https://rido-drop-backend.onrender.com';
     
     res.json({
       success: true,
