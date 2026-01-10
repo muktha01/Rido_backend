@@ -75,6 +75,7 @@ const RiderSchema = new mongoose.Schema(
     isOnline: { type: Boolean, default: false },
     lastLocationUpdate: { type: Date },
     lastSeen: { type: Date },
+    lastStatusChangeAt: { type: Date }, // Track when isOnline was last changed
     currentLocation: {
       type: { type: String, enum: ['Point'], default: 'Point' },
       coordinates: { type: [Number], default: [0, 0] }

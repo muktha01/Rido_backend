@@ -523,7 +523,12 @@ exports.createBooking = async (req, res) => {
       status = 'pending',
       currentStep = '0',
       cashCollected = false,
-      quickFee = 0
+      quickFee = 0,
+      // Wallet payment fields for split payments
+      walletUsed = false,
+      walletAmount = 0,
+      partialWalletPayment = false,
+      remainingAmount = 0
     } = req.body;
 
     // Validate required fields
@@ -775,7 +780,8 @@ exports.createBooking = async (req, res) => {
     // ============================================
     // DEDUCT WALLET PAYMENT AT BOOKING CREATION (SUPPORTS PARTIAL PAYMENTS)
     // ============================================
-    if (paymentMethod === 'wallet' && userId) {
+    // Process wallet payment if: payment method is wallet OR walletUsed flag is true
+    if ((paymentMethod === 'wallet' || walletUsed) && userId) {
       try {
         const User = require('../models/User');
         const Transaction = require('../models/Transaction');
@@ -799,14 +805,18 @@ exports.createBooking = async (req, res) => {
             customer.walletBalance = 0;
           }
           
-          // Calculate wallet deduction (partial or full)
-          const walletAmountToDeduct = Math.min(customer.walletBalance, totalPaymentAmount);
+          // Calculate wallet deduction (use provided walletAmount or calculate from balance)
+          const requestedWalletAmount = parseFloat(walletAmount) || 0;
+          const walletAmountToDeduct = requestedWalletAmount > 0 
+            ? Math.min(customer.walletBalance, requestedWalletAmount)
+            : Math.min(customer.walletBalance, totalPaymentAmount);
           const remainingAmount = totalPaymentAmount - walletAmountToDeduct;
           
           console.log(`💰 WALLET DEDUCTION - Booking Creation (Partial Payment Supported)`);
           console.log(`   Customer: ${customer.customerId || customer.phone}`);
           console.log(`   Current wallet balance: ₹${customer.walletBalance}`);
           console.log(`   Total payment amount: ₹${totalPaymentAmount}`);
+          console.log(`   Requested wallet amount: ₹${requestedWalletAmount}`);
           console.log(`   Wallet amount to deduct: ₹${walletAmountToDeduct}`);
           console.log(`   Remaining amount: ₹${remainingAmount}`);
           
@@ -835,7 +845,7 @@ exports.createBooking = async (req, res) => {
             userId: customer._id,
             amount: walletAmountToDeduct,
             type: 'debit',
-            category: 'booking_payment',
+            category: 'deduction',
             status: 'completed',
             bookingId: booking._id,
             description: walletAmountToDeduct < totalPaymentAmount
@@ -2256,8 +2266,8 @@ exports.getAvailableBookingsForDriver = async (req, res) => {
     // Find bookings that are not yet assigned to ANY rider, are pending, and match vehicle type
     // IMPORTANT: Only show bookings that have NO rider assigned (exclude accepted orders)
     // ✅ DECLINE FILTER: Exclude bookings this rider has already declined
-    // ✅ TIME FILTER: Only show bookings created in the last 5 minutes (fresh bookings only)
-    const fiveMinutesAgo = new Date(Date.now() - 5 * 60 * 1000);
+    // ✅ TIME FILTER: Only show bookings created in the last 10 minutes (fresh bookings only)
+    const tenMinutesAgo = new Date(Date.now() - 10 * 60 * 1000); // Increased from 5 to 10 minutes
     
     // ✅ CHECK: Don't show orders if rider is blocked or has negative balance
     const isRiderBlocked = rider.isBlocked === 'true' || rider.isBlocked === true;
@@ -2277,6 +2287,8 @@ exports.getAvailableBookingsForDriver = async (req, res) => {
       });
     }
 
+    // ✅ STRICT MATCHING: Match rider's vehicleType with booking's vehicleSubType
+    // Example: Rider has vehicleType="2W-Bike", booking must have vehicleSubType="2W-Bike"
     const query = {
       // Booking must not be assigned to any rider
       $and: [
@@ -2284,32 +2296,18 @@ exports.getAvailableBookingsForDriver = async (req, res) => {
           $or: [{ rider: { $exists: false } }, { rider: null }, { rider: '' }]
         }
       ],
-      vehicleType: normalizedVehicleType, // Use normalized vehicle type
+      // Match booking's vehicleSubType with rider's vehicleType (not category)
+      vehicleSubType: driverVehicleType, // Direct match: "2W-Bike" === "2W-Bike"
       // Only show bookings with 'pending' status (not 'accepted' or 'in_progress')
       status: 'pending',
       bookingStatus: { $nin: ['Completed', 'completed', 'Cancelled', 'cancelled', 'Ongoing', 'In Progress', 'Accepted'] },
       // Exclude bookings that this rider has already declined
       declinedBy: { $ne: rider._id },
-      // ✅ FRESHNESS FILTER: Only show bookings created in last 5 minutes
-      createdAt: { $gte: fiveMinutesAgo }
+      // ✅ FRESHNESS FILTER: Only show bookings created in last 10 minutes (increased from 5)
+      createdAt: { $gte: tenMinutesAgo }
     };
 
-    // ✅ ADD SUBTYPE FILTER: If driver has vehicleSubType, only show matching bookings
-    if (driverVehicleSubType) {
-      query.$and.push({
-        $or: [
-          // Either booking has matching subtype
-          { vehicleSubType: driverVehicleSubType },
-          // Or booking has no subtype set (legacy bookings)
-          { vehicleSubType: { $exists: false } },
-          { vehicleSubType: null },
-          { vehicleSubType: '' }
-        ]
-      });
-      console.log('🎯 Applied vehicleSubType filter:', driverVehicleSubType);
-    } else {
-      console.log('⚠️ Driver has no vehicleSubType set - will receive ALL bookings in category', normalizedVehicleType);
-    }
+    console.log('🎯 Strict matching: booking.vehicleSubType must equal rider.vehicleType:', driverVehicleType);
 
     console.log('🔍 Query:', JSON.stringify(query, null, 2));
 
@@ -3594,7 +3592,14 @@ exports.completeBooking = async (req, res) => {
     // ============================================
     // For online/wallet payments, credit rider wallet with earnings
     // IMPORTANT: Wallet portion goes to rider WITHOUT platform fee deduction
-    if (booking.rider && (isOnlinePayment || isWalletPayment)) {
+    
+    // Check if partial wallet payment was used (check early to include in condition)
+    const walletAmountUsed = booking.walletAmountUsed || 0;
+    const remainingAmount = booking.remainingAmountToPay || 0;
+    const isPartialWalletPayment = booking.partialWalletPayment || (walletAmountUsed > 0 && remainingAmount > 0);
+    
+    // Credit rider wallet for: online payments, wallet payments, OR partial wallet payments
+    if (booking.rider && (isOnlinePayment || isWalletPayment || isPartialWalletPayment)) {
       try {
         const Rider = require('../models/RiderSchema');
         const Transaction = require('../models/Transaction');
@@ -3603,11 +3608,6 @@ exports.completeBooking = async (req, res) => {
         const totalFare = parseFloat(booking.price || booking.amountPay || 0);
         const platformFee = booking.feeBreakdown?.platformFee || 0;
         const platformFeePercentage = booking.feeBreakdown?.platformFeePercentage || 8;
-        
-        // Check if partial wallet payment was used
-        const walletAmountUsed = booking.walletAmountUsed || 0;
-        const remainingAmount = booking.remainingAmountToPay || 0;
-        const isPartialWalletPayment = booking.partialWalletPayment || (walletAmountUsed > 0 && remainingAmount > 0);
         
         let riderEarnings;
         let walletEarnings = 0;
@@ -3718,6 +3718,14 @@ exports.completeBooking = async (req, res) => {
           console.log(`   Earnings credited: ₹${riderEarnings}`);
           console.log(`   New balance: ₹${rider.walletBalance}`);
           console.log(`   Category: booking_earning`);
+          
+          // ✅ UPDATE BOOKING totalDriverEarnings FOR SPLIT PAYMENTS
+          // This ensures Partner App shows correct earnings amount
+          if (isPartialWalletPayment) {
+            booking.totalDriverEarnings = riderEarnings;
+            await booking.save();
+            console.log(`✅ Updated booking.totalDriverEarnings to ₹${riderEarnings} for split payment`);
+          }
         } else {
           console.error('⚠️ Rider not found for wallet credit');
         }
@@ -3809,28 +3817,30 @@ exports.completeBooking = async (req, res) => {
       }
     }
 
-    // ✅ CHECK IF RIDER IS REFERRED AND TRACK MILESTONE PROGRESS
+    // ✅ PROCESS REFERRAL MILESTONES ASYNCHRONOUSLY (NON-BLOCKING)
+    // Move referral processing to background to avoid blocking completion response
     if (booking.rider) {
-      try {
-        const Referral = require('../models/Referral');
-        const ReferralCampaign = require('../models/ReferralCampaign');
-        const Rider = require('../models/RiderSchema');
-        const User = require('../models/User');
-        const Transaction = require('../models/Transaction');
+      setImmediate(async () => {
+        try {
+          const Referral = require('../models/Referral');
+          const ReferralCampaign = require('../models/ReferralCampaign');
+          const Rider = require('../models/RiderSchema');
+          const User = require('../models/User');
+          const Transaction = require('../models/Transaction');
 
-        // Get rider details
-        const riderDetails = await Rider.findById(booking.rider);
-        if (!riderDetails) {
-          console.log('⚠️ Rider not found for milestone tracking');
-        } else {
-          console.log('🎯 Checking referral milestones for rider:', riderDetails.phone);
+          // Get rider details
+          const riderDetails = await Rider.findById(booking.rider);
+          if (!riderDetails) {
+            console.log('⚠️ Rider not found for milestone tracking');
+          } else {
+            console.log('🎯 Checking referral milestones for rider:', riderDetails.phone);
 
-          // Find active referral record for this rider
-          const referral = await Referral.findOne({
-            referredUserPhone: riderDetails.phone,
-            vehicleType: booking.vehicleType,
-            status: { $in: ['pending', 'completed'] }
-          });
+            // Find active referral record for this rider
+            const referral = await Referral.findOne({
+              referredUserPhone: riderDetails.phone,
+              vehicleType: booking.vehicleType,
+              status: { $in: ['pending', 'completed'] }
+            });
 
           if (referral) {
             console.log('📊 Found referral record:', referral._id);
@@ -3930,17 +3940,19 @@ exports.completeBooking = async (req, res) => {
             console.log('ℹ️ No active referral found for this rider');
           }
         }
-      } catch (milestoneErr) {
-        console.error('⚠️ Error tracking milestone:', milestoneErr.message);
-        console.error(milestoneErr.stack);
-        // Don't fail booking completion if milestone tracking fails
-      }
+        } catch (milestoneErr) {
+          console.error('⚠️ Error tracking milestone (async):', milestoneErr.message);
+          console.error(milestoneErr.stack);
+        }
+      });
     }
 
-    // ✅ CHECK IF CUSTOMER IS REFERRED AND PROCESS FIRST BOOKING REFERRAL REWARD
+    // ✅ PROCESS CUSTOMER REFERRAL ASYNCHRONOUSLY (NON-BLOCKING)
+    // Move customer referral processing to background
     if (booking.userId) {
-      try {
-        const User = require('../models/User');
+      setImmediate(async () => {
+        try {
+          const User = require('../models/User');
         const Referral = require('../models/Referral');
         const CustomerReferralSettings = require('../models/CustomerReferralSettings');
         const Transaction = require('../models/Transaction');
@@ -4021,11 +4033,11 @@ exports.completeBooking = async (req, res) => {
             console.log('ℹ️ Not first booking for customer:', customer.customerId);
           }
         }
-      } catch (customerReferralErr) {
-        console.error('⚠️ Error processing customer referral:', customerReferralErr.message);
-        console.error(customerReferralErr.stack);
-        // Don't fail booking completion if customer referral processing fails
-      }
+        } catch (customerReferralErr) {
+          console.error('⚠️ Error processing customer referral (async):', customerReferralErr.message);
+          console.error(customerReferralErr.stack);
+        }
+      });
     }
 
     res.json({

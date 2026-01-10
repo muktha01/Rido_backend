@@ -216,23 +216,46 @@ exports.submitRiderReview = async (req, res) => {
     }
     
     // Verify rider is assigned to this booking
-    const assignedRiderId = booking.driver?.toString() || booking.rider;
-    if (assignedRiderId !== riderId) {
-      // Also check by rider phone or other identifiers
-      const rider = await Rider.findOne({
+    // riderId can be phone number, ObjectId, or riderId string
+    const mongoose = require('mongoose');
+    let riderQuery;
+    
+    // Check if riderId is a valid ObjectId
+    if (mongoose.Types.ObjectId.isValid(riderId) && riderId.length === 24) {
+      riderQuery = {
         $or: [
           { _id: riderId },
           { phone: riderId },
           { riderId: riderId }
         ]
+      };
+    } else {
+      // Not a valid ObjectId, so it's phone number or custom riderId
+      riderQuery = {
+        $or: [
+          { phone: riderId },
+          { riderId: riderId }
+        ]
+      };
+    }
+    
+    const rider = await Rider.findOne(riderQuery);
+    
+    if (!rider) {
+      return res.status(404).json({
+        success: false,
+        message: 'Rider not found'
       });
-      
-      if (!rider || (assignedRiderId !== rider._id.toString() && assignedRiderId !== rider.phone && assignedRiderId !== rider.riderId)) {
-        return res.status(403).json({
-          success: false,
-          message: 'Not authorized to review this booking'
-        });
-      }
+    }
+    
+    const assignedRiderId = booking.driver?.toString() || booking.rider?.toString();
+    const riderObjectId = rider._id.toString();
+    
+    if (assignedRiderId !== riderObjectId) {
+      return res.status(403).json({
+        success: false,
+        message: 'Not authorized to review this booking'
+      });
     }
     
     // Check if rider has already reviewed
@@ -248,7 +271,7 @@ exports.submitRiderReview = async (req, res) => {
       rating: parseInt(rating),
       feedback: feedback || '',
       reviewedAt: new Date(),
-      reviewedBy: riderId
+      reviewedBy: rider._id // Use the actual rider ObjectId
     };
     
     await booking.save();

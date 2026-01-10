@@ -142,6 +142,7 @@
 const Rider = require('../models/RiderSchema');
 const jwt = require('jsonwebtoken');
 const XLSX = require('xlsx');
+const { sendPushNotification } = require('../utils/pushNotifications');
 
 // Upload rider document to Cloudflare R2
 exports.uploadRiderDocument = async (req, res) => {
@@ -1115,6 +1116,31 @@ exports.blockRider = async (req, res) => {
     }
 
     console.log('✅ Rider blocked successfully:', rider.phone);
+    
+    // Send push notification to rider about blocking
+    if (rider.expoPushToken) {
+      try {
+        const isWalletBlock = rider.negativeBalanceGrace?.isBlockedForNegativeBalance === true;
+        await sendPushNotification(
+          rider.expoPushToken,
+          'Account Blocked',
+          isWalletBlock 
+            ? 'Your wallet balance is negative. Please recharge to continue.'
+            : (rider.blockReason || 'Your account has been blocked. Contact support.'),
+          {
+            type: 'ACCOUNT_BLOCKED',
+            isWalletBlock: isWalletBlock,
+            blockReason: rider.blockReason,
+            timestamp: new Date().toISOString()
+          }
+        );
+        console.log(`📲 Block notification sent to rider ${rider.phone}`);
+      } catch (pushError) {
+        console.error('❌ Failed to send push notification:', pushError);
+        // Don't fail the blocking operation if push fails
+      }
+    }
+    
     res.status(200).json({
       success: true,
       message: 'Rider blocked successfully',
@@ -1377,10 +1403,25 @@ exports.updateOnlineStatus = async (req, res) => {
       lastSeen: new Date()
     };
 
-    // Update isOnline status if provided
+    // Update isOnline status if provided WITH DEBOUNCING
     if (typeof isOnline === 'boolean') {
-      updateData.isOnline = isOnline;
-      console.log(`📱 Setting rider ${phone} online status to:`, isOnline);
+      // Prevent rapid status changes (debounce to 5 seconds)
+      const lastStatusChange = rider.lastStatusChangeAt;
+      const now = new Date();
+      
+      if (lastStatusChange && (now - lastStatusChange) < 5000) {
+        console.log(`⏸️ Status change too frequent for ${phone} (last change: ${(now - lastStatusChange)/1000}s ago), ignoring`);
+        // Don't update isOnline, but still update other fields
+      } else {
+        // Only update if status actually changed or enough time passed
+        if (rider.isOnline !== isOnline) {
+          updateData.isOnline = isOnline;
+          updateData.lastStatusChangeAt = now;
+          console.log(`📱 Setting rider ${phone} online status to:`, isOnline);
+        } else {
+          console.log(`✓ Rider ${phone} already at status ${isOnline}, skipping update`);
+        }
+      }
     }
 
     // Update location if provided

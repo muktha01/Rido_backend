@@ -565,12 +565,10 @@ class WebSocketServer {
 
             const pickupLat = booking.fromAddress.latitude;
             const pickupLon = booking.fromAddress.longitude;
-            const requiredVehicleType = this.normalizeVehicleType(booking.vehicleType);
-            const requiredVehicleSubType = booking.vehicleSubType;
+            const requiredVehicleSubType = booking.vehicleSubType; // Use specific type
             const maxDistance = 5; // 5km radius - same as new booking broadcast
 
             console.log('[WS] 🎯 Broadcasting tip update to nearby riders:', {
-                vehicleType: requiredVehicleType,
                 vehicleSubType: requiredVehicleSubType,
                 pickup: { lat: pickupLat, lon: pickupLon },
                 tipAmount: tipMessage.tipAmount
@@ -582,24 +580,20 @@ class WebSocketServer {
             const Rider = require('./models/RiderSchema');
             const allRiders = await Rider.find({ 
                 isOnline: true 
-            }).select('_id vehicleType vehicleSubType preferredArea currentLocation');
+            }).select('_id vehicleType preferredArea currentLocation');
 
             // Send to nearby riders who could see this booking
             for (const rider of allRiders) {
                 const riderId = rider._id.toString();
-                const riderVehicleType = this.normalizeVehicleType(rider.vehicleType);
-                const riderVehicleSubType = rider.vehicleSubType;
+                const riderVehicleType = rider.vehicleType; // Direct vehicleType
                 
-                // Check vehicle type match
-                if (riderVehicleType !== requiredVehicleType) {
+                // ✅ STRICT MATCHING: Rider's vehicleType must match booking's vehicleSubType
+                if (!riderVehicleType || !requiredVehicleSubType) {
                     continue;
                 }
                 
-                // Check vehicle subtype match if booking has specific subtype
-                if (requiredVehicleSubType) {
-                    if (!riderVehicleSubType || riderVehicleSubType !== requiredVehicleSubType) {
-                        continue;
-                    }
+                if (riderVehicleType !== requiredVehicleSubType) {
+                    continue;
                 }
 
                 // Determine which location to use for distance calculation
@@ -718,40 +712,40 @@ class WebSocketServer {
             });
 
             let notifiedRiders = 0;
-            const maxDistance = 5; // 5km radius
+            const maxDistance = process.env.BROADCAST_RADIUS_KM || 7; // 7km radius (configurable)
             const ridersForPushNotification = []; // Collect riders without active WS connection
 
             // Get all riders from DB to check preferred area settings
             const Rider = require('./models/RiderSchema');
+            const twoMinutesAgo = new Date(Date.now() - 2 * 60 * 1000);
             const allRiders = await Rider.find({ 
-                isOnline: true 
+                $or: [
+                    { isOnline: true },
+                    { lastSeen: { $gte: twoMinutesAgo } } // Include riders online in last 2 minutes
+                ]
             }).select('_id vehicleType vehicleSubType preferredArea currentLocation');
+
+            console.log(`[WS] 🔍 Found ${allRiders.length} riders (online or recently active)`);
 
             // Iterate through all online riders
             for (const rider of allRiders) {
                 const riderId = rider._id.toString();
-                const riderVehicleType = this.normalizeVehicleType(rider.vehicleType);
-                const riderVehicleSubType = rider.vehicleSubType;
+                const riderVehicleType = rider.vehicleType; // Use direct vehicleType (e.g., "2W-Bike")
                 
-                // Check vehicle type match (category level)
-                if (riderVehicleType !== requiredVehicleType) {
+                // ✅ STRICT MATCHING: Rider's vehicleType must match booking's vehicleSubType
+                // Example: Booking has vehicleSubType="2W-Bike", rider must have vehicleType="2W-Bike"
+                if (!riderVehicleType || !requiredVehicleSubType) {
+                    console.log(`[WS] ⏭️ Skipping rider ${riderId}: missing vehicle type info`);
                     continue;
                 }
                 
-                // Check vehicle subtype match (specific type like Bike vs Scooter)
-                // If booking has a subtype specified, only match riders with that exact subtype
-                if (requiredVehicleSubType) {
-                    if (!riderVehicleSubType) {
-                        // Rider has no subtype set - skip them
-                        console.log(`[WS] ⏭️ Skipping rider ${riderId}: rider has no vehicleSubType set (required: ${requiredVehicleSubType})`);
-                        continue;
-                    }
-                    if (riderVehicleSubType !== requiredVehicleSubType) {
-                        // Subtype mismatch
-                        console.log(`[WS] ⏭️ Skipping rider ${riderId}: subtype mismatch (rider: ${riderVehicleSubType}, required: ${requiredVehicleSubType})`);
-                        continue;
-                    }
+                if (riderVehicleType !== requiredVehicleSubType) {
+                    // Rider's vehicle type doesn't match booking's required subtype - skip
+                    console.log(`[WS] ⏭️ Skipping rider ${riderId}: type mismatch (rider: ${riderVehicleType}, required: ${requiredVehicleSubType})`);
+                    continue;
                 }
+                
+                console.log(`[WS] ✅ Rider ${riderId} matches: ${riderVehicleType} === ${requiredVehicleSubType}`);
 
                 // Determine which location to use for distance calculation
                 let riderLat, riderLon, usingPreferredArea = false;
@@ -776,8 +770,10 @@ class WebSocketServer {
                         riderLat = rider.currentLocation.coordinates[1]; // MongoDB stores as [lon, lat]
                         riderLon = rider.currentLocation.coordinates[0];
                     } else {
-                        console.log(`[WS] ⚠️ No location data for rider ${riderId}`);
-                        continue;
+                        console.log(`[WS] ⚠️ No location data for rider ${riderId}, sending order anyway with unknown distance`);
+                        // Set flag to send order with distance as "unknown"
+                        riderLat = null;
+                        riderLon = null;
                     }
                 }
 
@@ -800,16 +796,22 @@ class WebSocketServer {
                 }
 
                 // Calculate distance from rider's location to target (pickup or drop)
-                const distance = this.getDistanceFromLatLonInKm(
-                    riderLat,
-                    riderLon,
-                    targetLat,
-                    targetLon
-                );
+                let distance;
+                if (riderLat && riderLon) {
+                    distance = this.getDistanceFromLatLonInKm(
+                        riderLat,
+                        riderLon,
+                        targetLat,
+                        targetLon
+                    );
+                    console.log(`[WS] 🔍 Checking rider ${riderId}: ${distance.toFixed(2)}km to ${checkDropLocation ? 'DROP' : 'PICKUP'}, vehicle: ${riderVehicleType}${usingPreferredArea ? ' (preferred area)' : ''}`);
+                } else {
+                    // No location - send anyway with special distance marker
+                    distance = 0; // Will be shown as "Location updating..."
+                    console.log(`[WS] 🔍 Checking rider ${riderId}: NO LOCATION, sending anyway, vehicle: ${riderVehicleType}`);
+                }
 
-                console.log(`[WS] 🔍 Checking rider ${riderId}: ${distance.toFixed(2)}km to ${checkDropLocation ? 'DROP' : 'PICKUP'}, vehicle: ${riderVehicleType}${usingPreferredArea ? ' (preferred area)' : ''}`);
-
-                // Only notify if within range
+                // Only notify if within range (or no location available)
                 if (distance <= maxDistance) {
                     const ws = this.riderConnections.get(riderId);
                     
@@ -831,7 +833,7 @@ class WebSocketServer {
                             bookingId: booking._id,
                             from: booking.fromAddress,
                             to: drop || {},
-                            driverToFromKm: distance.toFixed(2),
+                            driverToFromKm: (riderLat && riderLon) ? distance.toFixed(2) : 'Calculating',
                             fromToDropKm: fromToDropKm > 0 ? fromToDropKm.toFixed(2) : '0',
                             price: booking.price || Number(booking.amountPay) || 0,
                             totalFare: booking.price || Number(booking.amountPay) || 0,
@@ -860,15 +862,28 @@ class WebSocketServer {
                         // Send via WebSocket (real-time)
                         this.sendToClient(ws, notificationData);
                         notifiedRiders++;
-                        console.log(`[WS] ✅ Notified rider ${riderId} via WebSocket (${distance.toFixed(2)}km away)${usingPreferredArea ? ' - preferred area' : ''}`);
+                        const distanceStr = (riderLat && riderLon) ? distance.toFixed(2) : 'unknown';
+                        console.log(`[WS] ✅ Notified rider ${riderId} via WebSocket (${distanceStr}km away)${usingPreferredArea ? ' - preferred area' : ''}`);
                     } else {
-                        // Store for push notification (rider offline or app in background)
-                        ridersForPushNotification.push({
-                            riderId,
-                            distance: distance.toFixed(2),
-                            ...notificationData.booking
-                        });
-                        console.log(`[WS] 📲 Queued rider ${riderId} for push notification (${distance.toFixed(2)}km away)`);
+                        // WebSocket not connected - try retry after 1 second, then push notification
+                        console.log(`[WS] ⚠️ WebSocket not connected for rider ${riderId}, will retry in 1 second`);
+                        
+                        setTimeout(() => {
+                            const retryWs = this.riderConnections.get(riderId);
+                            if (retryWs && retryWs.readyState === WebSocket.OPEN) {
+                                this.sendToClient(retryWs, notificationData);
+                                console.log(`[WS] ✅ Retry successful: Notified rider ${riderId} via WebSocket`);
+                            } else {
+                                // Still not connected - queue for push notification
+                                const distanceStr = (riderLat && riderLon) ? distance.toFixed(2) : 'unknown';
+                                ridersForPushNotification.push({
+                                    riderId,
+                                    distance: distanceStr,
+                                    ...notificationData.booking
+                                });
+                                console.log(`[WS] 📲 Queued rider ${riderId} for push notification (${distanceStr}km away)`);
+                            }
+                        }, 1000); // 1 second retry delay
                     }
                 }
             }

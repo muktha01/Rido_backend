@@ -2,6 +2,7 @@ const Rider = require('../models/RiderSchema');
 const Transaction = require('../models/Transaction');
 const Withdrawal = require('../models/Withdrawal');
 const mongoose = require('mongoose');
+const { sendPushNotification } = require('../utils/pushNotifications');
 
 // Get rider wallet balance
 exports.getRiderBalance = async (req, res) => {
@@ -120,6 +121,11 @@ exports.addMoneyToRider = async (req, res) => {
     // ============================================
     // AUTOMATICALLY UNBLOCK RIDER WHEN RECHARGED
     // ============================================
+    let wasWalletBlocked = false;
+    if (rider.negativeBalanceGrace?.isBlockedForNegativeBalance === true) {
+      wasWalletBlocked = true;
+    }
+    
     if (rider.walletBalance >= 100) {
       console.log(`💰 Wallet recharged to ₹${rider.walletBalance} - Unblocking rider`);
       
@@ -140,6 +146,33 @@ exports.addMoneyToRider = async (req, res) => {
     
     await rider.save();
     
+    // ============================================
+    // SEND REAL-TIME PUSH NOTIFICATION IF UNBLOCKED
+    // ============================================
+    if (wasWalletBlocked && rider.walletBalance >= 100 && rider.isBlocked === 'false') {
+      console.log(`📲 Sending unblock notification to rider ${rider.phone}`);
+      
+      if (rider.expoPushToken) {
+        try {
+          await sendPushNotification(rider.expoPushToken, {
+            title: '✅ Account Activated',
+            body: `Your wallet has been recharged to ₹${rider.walletBalance.toFixed(2)}. You can now go online and accept orders!`,
+            data: {
+              type: 'WALLET_UNBLOCKED',
+              walletBalance: rider.walletBalance,
+              isBlocked: false,
+              timestamp: new Date().toISOString()
+            }
+          });
+          console.log(`✅ Unblock notification sent successfully`);
+        } catch (notifError) {
+          console.error(`❌ Failed to send unblock notification:`, notifError.message);
+        }
+      } else {
+        console.log(`⚠️ No push token found for rider ${rider.phone}`);
+      }
+    }
+    
     const transaction = await Transaction.create({ 
       userId: riderId, 
       type: 'credit', 
@@ -152,7 +185,10 @@ exports.addMoneyToRider = async (req, res) => {
     
     res.json({ 
       balance: rider.walletBalance,
-      transaction 
+      transaction,
+      unblocked: wasWalletBlocked && rider.isBlocked === 'false',
+      isBlocked: rider.isBlocked,
+      blockReason: rider.blockReason
     });
   } catch (err) {
     res.status(500).json({ message: 'Server error', error: err.message });
