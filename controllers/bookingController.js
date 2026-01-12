@@ -939,23 +939,23 @@ exports.createBooking = async (req, res) => {
     booking.broadcastCount = 1;
     await booking.save();
 
-    // ✅ AUTO-CANCEL BOOKING AFTER 5 MINUTES IF NOT ACCEPTED
+    // ✅ AUTO-CANCEL BOOKING AFTER 10 MINUTES IF NOT ACCEPTED
     setTimeout(async () => {
       try {
         const bookingCheck = await Booking.findById(booking._id);
         
-        // If booking still pending after 5 minutes, auto-cancel
+        // If booking still pending after 10 minutes, auto-cancel
         if (bookingCheck && bookingCheck.status === 'pending' && !bookingCheck.rider) {
-          console.log(`⏰ Auto-canceling booking ${booking._id} - no driver accepted within 5 minutes`);
+          console.log(`⏰ Auto-canceling booking ${booking._id} - no driver accepted within 10 minutes`);
           
           bookingCheck.status = 'cancelled';
           bookingCheck.bookingStatus = 'Cancelled';
           bookingCheck.cancelledBy = 'system';
-          bookingCheck.cancellationReason = 'No driver available - Auto-cancelled after 5 minutes';
+          bookingCheck.cancellationReason = 'No driver available - Auto-cancelled after 10 minutes';
           bookingCheck.cancelledAt = new Date();
           await bookingCheck.save();
           
-          console.log(`✅ Booking ${booking._id} auto-cancelled due to timeout`);
+          console.log(`✅ Booking ${booking._id} auto-cancelled due to 10 minute timeout`);
           
           // Process refund if wallet payment
           if (bookingCheck.paymentMethod === 'wallet' && bookingCheck.paymentStatus === 'completed' && bookingCheck.walletDeductedAtCreation) {
@@ -1007,7 +1007,7 @@ exports.createBooking = async (req, res) => {
       } catch (err) {
         console.error(`❌ Error auto-canceling booking ${booking._id}:`, err.message);
       }
-    }, 5 * 60 * 1000); // 5 minutes
+    }, 10 * 60 * 1000); // 10 minutes
 
     // ✅ BROADCAST NEW BOOKING TO NEARBY RIDERS VIA WEBSOCKET
     try {

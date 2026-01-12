@@ -258,6 +258,52 @@ setTimeout(async () => {
 
 console.log('🤖 Auto-refund job started - will run every hour to refund expired bookings');
 
+// ============================================
+// PERIODIC RE-BROADCAST: Pending Bookings
+// ============================================
+// Every 30 seconds, re-broadcast all pending bookings to online riders
+// This ensures riders see orders even if they:
+// 1. Came online after booking was created
+// 2. Ignored the order (didn't accept or decline)
+// 3. Dismissed the notification accidentally
+
+setInterval(async () => {
+  try {
+    const Booking = require('./models/Booking');
+    
+    // Find all bookings that are:
+    // 1. Status = 'pending' (not accepted yet)
+    // 2. No rider assigned
+    // 3. Created less than 10 minutes ago (before auto-cancel)
+    const tenMinutesAgo = new Date(Date.now() - 10 * 60 * 1000);
+    const pendingBookings = await Booking.find({
+      status: 'pending',
+      rider: null,
+      createdAt: { $gte: tenMinutesAgo }
+    });
+    
+    if (pendingBookings.length > 0) {
+      console.log(`🔄 [Re-Broadcast] Found ${pendingBookings.length} pending bookings to re-broadcast`);
+      
+      // Re-broadcast each booking to ALL online riders
+      for (const booking of pendingBookings) {
+        if (global.wsServer && typeof global.wsServer.broadcastNewBooking === 'function') {
+          try {
+            await global.wsServer.broadcastNewBooking(booking);
+            console.log(`✅ [Re-Broadcast] Booking ${booking._id} re-broadcasted`);
+          } catch (broadcastErr) {
+            console.error(`❌ [Re-Broadcast] Error broadcasting ${booking._id}:`, broadcastErr.message);
+          }
+        }
+      }
+    }
+  } catch (err) {
+    console.error('❌ Error in re-broadcast job:', err.message);
+  }
+}, 30000); // Every 30 seconds
+
+console.log('🔄 Periodic re-broadcast job started - will re-broadcast pending bookings every 30 seconds');
+
 const PORT = process.env.PORT || 3000;
 
 // Start server

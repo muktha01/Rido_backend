@@ -147,6 +147,11 @@ class WebSocketServer {
                 message: 'Connected to RidoDrop tracking server'
             });
 
+            // Broadcast any pending bookings to this newly connected rider
+            this.broadcastPendingBookingsToRider(riderId).catch(err => {
+                console.error(`[WS] Error broadcasting pending bookings to rider ${riderId}:`, err);
+            });
+
             // Handle incoming messages
             ws.on('message', (data) => {
                 ('[WS] Raw message received:', data);
@@ -687,6 +692,117 @@ class WebSocketServer {
         if (typeStr.includes('truck') || typeStr === '4w' || typeStr === 'pickup') return 'Truck';
         if (type === '2W' || type === '3W' || type === 'Truck') return type;
         return null;
+    }
+
+    // Broadcast all pending bookings to a specific rider who just connected
+    async broadcastPendingBookingsToRider(riderId) {
+        try {
+            console.log(`[WS] 📋 Checking pending bookings for newly connected rider ${riderId}`);
+
+            const Booking = require('./models/Booking');
+            const Rider = require('./models/RiderSchema');
+
+            // Get rider details
+            const rider = await Rider.findById(riderId);
+            if (!rider) {
+                console.log(`[WS] ⚠️ Rider ${riderId} not found in database`);
+                return;
+            }
+
+            // Find all pending bookings (created in last 10 minutes)
+            const tenMinutesAgo = new Date(Date.now() - 10 * 60 * 1000);
+            const pendingBookings = await Booking.find({
+                status: 'pending',
+                rider: null,
+                createdAt: { $gte: tenMinutesAgo }
+            });
+
+            console.log(`[WS] 📦 Found ${pendingBookings.length} pending bookings`);
+
+            if (pendingBookings.length === 0) {
+                return;
+            }
+
+            // Send each relevant booking to this rider
+            for (const booking of pendingBookings) {
+                // Check vehicle type match
+                if (booking.vehicleSubType !== rider.vehicleType) {
+                    continue;
+                }
+
+                // Check distance (if rider has location)
+                if (booking.fromAddress?.latitude && booking.fromAddress?.longitude) {
+                    let riderLat, riderLon;
+
+                    // Get rider location
+                    const locationFromMemory = this.riderLocations.get(riderId);
+                    if (locationFromMemory) {
+                        riderLat = locationFromMemory.latitude;
+                        riderLon = locationFromMemory.longitude;
+                    } else if (rider.currentLocation?.coordinates?.[1] && rider.currentLocation?.coordinates?.[0]) {
+                        riderLat = rider.currentLocation.coordinates[1];
+                        riderLon = rider.currentLocation.coordinates[0];
+                    }
+
+                    if (riderLat && riderLon) {
+                        const distance = this.getDistanceFromLatLonInKm(
+                            riderLat,
+                            riderLon,
+                            booking.fromAddress.latitude,
+                            booking.fromAddress.longitude
+                        );
+
+                        const maxDistance = process.env.BROADCAST_RADIUS_KM || 7;
+                        if (distance > maxDistance) {
+                            console.log(`[WS] ⏭️ Skipping booking ${booking._id}: too far (${distance.toFixed(2)}km)`);
+                            continue;
+                        }
+
+                        console.log(`[WS] ✅ Sending pending booking ${booking._id} to rider ${riderId} (${distance.toFixed(2)}km away)`);
+                    }
+                }
+
+                // Send the booking to this specific rider
+                const ws = this.riderConnections.get(riderId);
+                if (ws && ws.readyState === 1) {
+                    const drop = booking.dropLocation?.[0];
+                    let fromToDropKm = 0;
+                    if (drop?.latitude && drop?.longitude) {
+                        fromToDropKm = this.getDistanceFromLatLonInKm(
+                            booking.fromAddress.latitude,
+                            booking.fromAddress.longitude,
+                            drop.latitude,
+                            drop.longitude
+                        );
+                    }
+
+                    this.sendToClient(ws, {
+                        type: 'new_booking',
+                        booking: {
+                            bookingId: booking._id,
+                            from: booking.fromAddress,
+                            to: drop || {},
+                            driverToFromKm: 'Calculating',
+                            fromToDropKm: fromToDropKm > 0 ? fromToDropKm.toFixed(2) : '0',
+                            price: booking.price || Number(booking.amountPay) || 0,
+                            totalFare: booking.price || Number(booking.amountPay) || 0,
+                            amountPay: booking.amountPay || booking.price?.toString() || '0',
+                            baseFare: booking.baseFare || booking.price,
+                            totalDriverEarnings: booking.totalDriverEarnings || 0,
+                            platformFee: booking.feeBreakdown?.platformFee || 0,
+                            gst: booking.feeBreakdown?.gstAmount || 0,
+                            quickFee: booking.quickFee || 0,
+                            status: booking.status || booking.bookingStatus,
+                            vehicleType: booking.vehicleType,
+                            payFrom: booking.payFrom || 'Pay on Delivery'
+                        },
+                        timestamp: Date.now()
+                    });
+                }
+            }
+        } catch (error) {
+            console.error('[WS] ❌ Error broadcasting pending bookings to rider:', error);
+        }
     }
 
     // Broadcast new booking to nearby riders
